@@ -1,6 +1,6 @@
 # 선착순 쿠폰: 한 트랜잭션 안의 조회 후 차감 경쟁
 
-> Naive 버전은 구현했고, 조건부 UPDATE 버전은 아직 구현 전이다. 본문이 비어 있는 동안 해당 테스트는 skip된다.
+> Naive 버전으로 초과 발급을 재현하고, 조건부 UPDATE 버전으로 막은 것을 같은 조건에서 측정했다.
 
 ## 상황
 
@@ -39,7 +39,7 @@ PostgreSQL, 격리 수준은 기본값 Read Committed.
 
 판단과 차감을 **한 문장**으로 묶는다: 조건부 UPDATE로 "남아 있을 때만 차감"하고, 실제로 차감된 행이 있을 때만 같은 트랜잭션에서 발급 기록을 남긴다. 이렇게 하면 조건 검사가 잠금을 잡은 뒤 최신 값에 대해 다시 평가되므로, 오래된 읽기로 결정하는 틈이 사라진다.
 
-구현 위치 → [`ConditionalUpdateCouponIssuer.issue`](src/main/kotlin/lab/scenario/coupon/ConditionalUpdateCouponIssuer.kt)
+구현 → [`ConditionalUpdateCouponIssuer.issue`](src/main/kotlin/lab/scenario/coupon/ConditionalUpdateCouponIssuer.kt)
 
 ## 실험 구성
 
@@ -48,7 +48,7 @@ PostgreSQL, 격리 수준은 기본값 Read Committed.
 | 파일 | 내용 | 상태 |
 | --- | --- | --- |
 | `src/main/kotlin/.../NaiveCouponIssuer.kt` | 한 트랜잭션 안에서 읽고 → 판단 → 기록 → 차감 | 완료 |
-| `src/main/kotlin/.../ConditionalUpdateCouponIssuer.kt` | 조건부 UPDATE 한 문장으로 판단 + 차감 | 구현 전 |
+| `src/main/kotlin/.../ConditionalUpdateCouponIssuer.kt` | 조건부 UPDATE 한 문장으로 판단 + 차감 | 완료 |
 | `src/main/kotlin/.../CouponIssuer.kt` | 인터페이스 `issue(eventId, userId): IssueResult` | 완료 |
 | `src/main/resources/schema.sql` | `coupon`, `coupon_issue` (`(user_id, event_id)` 유니크) | 완료 |
 | `src/test/kotlin/.../support/` | Testcontainers PostgreSQL, 픽스처, 동시 요청 실행기, 지연 훅 | 완료 |
@@ -114,24 +114,27 @@ Docker가 실행 중이어야 한다 (Testcontainers가 `postgres:18-alpine`을 
 ./gradlew :lab:coupon-race:test -Prace.window.ms=200
 ```
 
-- 발급 메서드 본문이 `TODO("not implemented yet")`인 동안에는 `ConcurrentIssueRunner`가 이를 감지해 테스트를 **skip**(가정 실패)으로 처리한다. CI도 그래서 초록이다.
-- 본문을 채우면 같은 명령으로 바로 돈다. 결과 표는 콘솔에 출력된다.
+- 발급 메서드 본문이 `TODO("not implemented yet")`이면 `ConcurrentIssueRunner`가 이를 감지해 테스트를 **skip**(가정 실패)으로 처리한다. 지금은 두 구현이 모두 있어 네 테스트가 다 돈다.
+- 결과 표는 콘솔에 출력된다.
 
 ## 측정 결과
 
-PostgreSQL 18, Read Committed, 동시 요청 100명. 지연 훅 50ms는 4회, 0ms는 3회 실행한 범위다. 모든 실행에서 성공 응답 수와 `coupon_issue` 건수는 같았다.
+PostgreSQL 18, Read Committed, 동시 요청 100명. Naive는 지연 훅 50ms 8회, 0ms 6회, 조건부 UPDATE는 50ms 4회, 0ms 3회 실행한 범위다. 모든 실행에서 성공 응답 수와 `coupon_issue` 건수는 같았고, 예외는 없었다.
 
 | 구현 | 시작 수량 | 동시 요청 | 지연 훅 | 성공 응답 | coupon_issue 건수 | 최종 remaining |
 | --- | --- | --- | --- | --- | --- | --- |
-| Naive | 1 | 100 | 50ms | 24 ~ 31 | 24 ~ 31 | -23 ~ -30 |
-| Naive | 10 | 100 | 50ms | 40 ~ 47 | 40 ~ 47 | -30 ~ -37 |
-| Naive | 1 | 100 | 0ms | 15 ~ 19 | 15 ~ 19 | -14 ~ -18 |
-| Naive | 10 | 100 | 0ms | 25 ~ 31 | 25 ~ 31 | -15 ~ -21 |
-| 조건부 UPDATE | 1 | 100 | 50ms | 구현 전 | | |
-| 조건부 UPDATE | 10 | 100 | 50ms | 구현 전 | | |
+| Naive | 1 | 100 | 50ms | 24 ~ 46 | 24 ~ 46 | -23 ~ -45 |
+| Naive | 10 | 100 | 50ms | 40 ~ 61 | 40 ~ 61 | -30 ~ -51 |
+| Naive | 1 | 100 | 0ms | 15 ~ 30 | 15 ~ 30 | -14 ~ -29 |
+| Naive | 10 | 100 | 0ms | 25 ~ 42 | 25 ~ 42 | -15 ~ -32 |
+| 조건부 UPDATE | 1 | 100 | 50ms | 1 | 1 | 0 |
+| 조건부 UPDATE | 10 | 100 | 50ms | 10 | 10 | 0 |
+| 조건부 UPDATE | 1 | 100 | 0ms | 1 | 1 | 0 |
+| 조건부 UPDATE | 10 | 100 | 0ms | 10 | 10 | 0 |
 
 관찰한 점:
 
-- 모든 실행에서 `최종 remaining = 시작 수량 - 발급 건수`가 정확히 맞았다. 예를 들어 시작 1에서 28건이 나간 실행은 remaining이 1 - 28 = -27이었다. 차감은 하나도 사라지지 않았다. 문제는 발급 여부를 오래된 값으로 판단한 데 있고, 그 결과가 초과 발급이다.
+- Naive는 모든 실행에서 `최종 remaining = 시작 수량 - 발급 건수`가 정확히 맞았다. 예를 들어 시작 1에서 28건이 나간 실행은 remaining이 1 - 28 = -27이었다. 차감은 하나도 사라지지 않았다. 문제는 발급 여부를 오래된 값으로 판단한 데 있고, 그 결과가 초과 발급이다.
 - 지연 훅을 꺼도(0ms) 초과 발급은 매번 재현됐다. 훅은 틈을 넓혀 건수를 키울 뿐, 현상 자체를 만들지는 않는다.
+- 조건부 UPDATE는 모든 실행에서 발급 건수가 시작 수량과 같고 remaining이 0이었다. 나머지 요청은 모두 매진 응답을 받았다. 판단(`remaining > 0`)이 행 잠금을 잡은 UPDATE 안에서 최신 값으로 이뤄지기 때문이다.
 - 읽어 둔 값으로 덮어쓰는 갱신 손실(Lost Update)은 remaining이 음수로 드러나지 않는 다른 현상이라 별도 실험으로 다룬다.

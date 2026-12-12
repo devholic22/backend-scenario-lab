@@ -17,6 +17,17 @@ class ConditionalUpdateCouponIssuer(
         userId: Long,
     ): IssueResult {
         // TODO: 구현 - 남은 수량 확인과 차감을 한 문장으로 처리하고, 차감에 성공했을 때만 같은 트랜잭션에서 발급 기록을 남긴다.
-        TODO("not implemented yet")
+        val issued = jdbc.sql("UPDATE coupon SET remaining = remaining - 1 WHERE event_id = :eventId AND remaining > 0")
+            .param("eventId", eventId)
+            .update()
+
+        if (issued > 0) {
+            jdbc.sql("INSERT INTO coupon_issue (event_id, user_id) VALUES (:eventId, :userId)")
+                .param("eventId", eventId)
+                .param("userId", userId)
+                .update()
+            return IssueResult.ISSUED
+        }
+        return IssueResult.SOLD_OUT
     }
 }
