@@ -1,0 +1,11 @@
+spring:
+  application:
+    name: coupon-race-lab
+  sql:
+    init:
+      mode: always
+  datasource:
+    hikari:
+      # 동시 요청 100개가 커넥션 풀에서 줄 서지 않고 한꺼번에 DB까지 가도록 넉넉히 둔다.
+      # 풀이 작으면 앞 요청이 커밋한 뒤에 뒤 요청이 읽게 되어 경쟁이 줄어든다.
+      maximum-pool-size: 110
