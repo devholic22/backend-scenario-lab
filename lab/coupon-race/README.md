@@ -1,6 +1,7 @@
 # 선착순 쿠폰: 한 트랜잭션 안의 조회 후 차감 경쟁
 
 > Naive 버전으로 초과 발급을 재현하고, 조건부 UPDATE 버전으로 막은 것을 같은 조건에서 측정했다.
+> 읽어 둔 값으로 덮어쓰는 세 번째 구현으로, remaining에 드러나지 않는 갱신 손실(Lost Update)도 같은 조건에서 재현했다.
 
 ## 상황
 
@@ -33,7 +34,7 @@ PostgreSQL, 격리 수준은 기본값 Read Committed.
 ## 반례로 짚어 본 것
 
 - **B가 기다리지 않고 바로 바꾼다면?** A가 나중에 롤백하면, A가 바꾼 값 위에 덮어쓴 B의 변경도 같이 사라지거나 꼬인다. 그래서 DB는 같은 행에 대한 쓰기를 앞 트랜잭션이 끝날 때까지 대기시킨다. (대기 자체는 정상 동작이다.)
-- **B가 자기가 읽은 값에서 뺀다면?** (`remaining = 읽은 값 - 1`, 즉 1 - 1 = 0을 써 넣는다면) remaining은 0으로 멀쩡해 보이지만 발급 기록은 2건이다. 숫자로는 드러나지 않는 **조용한 초과 발급**이다. 그래서 동시 요청 실행기(`ConcurrentIssueRunner`)는 remaining만 보지 않고 coupon_issue 건수도 함께 센다.
+- **B가 자기가 읽은 값에서 뺀다면?** (`remaining = 읽은 값 - 1`, 즉 1 - 1 = 0을 써 넣는다면) remaining은 0으로 멀쩡해 보이지만 발급 기록은 2건이다. 숫자로는 드러나지 않는 **조용한 초과 발급**이다. 그래서 동시 요청 실행기(`ConcurrentIssueRunner`)는 remaining만 보지 않고 coupon_issue 건수도 함께 센다. 이 경우는 세 번째 구현(`ReadThenOverwriteCouponIssuer`)으로 따로 재현한다. 아래 [세 구현 비교](#세-구현-비교) 참고.
 
 ## 해결 방향
 
@@ -41,14 +42,43 @@ PostgreSQL, 격리 수준은 기본값 Read Committed.
 
 구현 → [`ConditionalUpdateCouponIssuer.issue`](src/main/kotlin/lab/scenario/coupon/ConditionalUpdateCouponIssuer.kt)
 
+## 세 구현 비교
+
+같은 스키마, 같은 동시 요청 실행기, 같은 지연 훅에서 발급 구현만 바꾼다.
+
+| 구현 | 차감 방식 | 일어나는 현상 | 숫자로 드러나는가 |
+| --- | --- | --- | --- |
+| [`NaiveCouponIssuer`](src/main/kotlin/lab/scenario/coupon/NaiveCouponIssuer.kt) | 조회 후 판단, `remaining = remaining - 1` | 초과 발급. 차감은 하나도 사라지지 않는다 | 드러남: remaining이 **음수**가 된다 |
+| [`ReadThenOverwriteCouponIssuer`](src/main/kotlin/lab/scenario/coupon/ReadThenOverwriteCouponIssuer.kt) | 조회 후 판단, 읽어 둔 값에서 1을 뺀 값으로 **덮어쓰기** | 초과 발급 + 갱신 손실(Lost Update). 동시에 쓴 차감이 서로를 지운다 | 안 드러남: remaining이 **0 이상, 시작 수량 - 1 이하**에 남는다. `coupon_issue` 건수를 세야 보인다 |
+| [`ConditionalUpdateCouponIssuer`](src/main/kotlin/lab/scenario/coupon/ConditionalUpdateCouponIssuer.kt) | 조건부 UPDATE 한 문장으로 판단 + 차감 | 없음 | 발급 건수 = 시작 수량, remaining = 0 |
+
+- Naive와 덮어쓰기 버전은 둘 다 `coupon`을 읽은 직후(지연 훅이 걸리는 지점)에 판단한다. 차이는 차감을 쓰는 방식 하나다.
+- Naive의 UPDATE는 앞 트랜잭션을 기다린 뒤 **최신 값**에서 1을 빼므로 `최종 remaining = 시작 수량 - 발급 건수`가 맞는다. 그래서 초과 발급이 음수로 바로 보인다.
+- 덮어쓰기 버전은 요청마다 "자기가 읽은 값 - 1"이라는 **상수**를 써 넣는다. 같은 행에 대한 쓰기는 잠금 때문에 차례로 실행되지만, 뒤에 실행된 쓰기는 앞의 결과를 보지 않고 자기 상수로 덮어쓴다. 앞의 차감은 사라진다. remaining만 감시하면 놓치는 초과 발급이다.
+- 측정값은 아래 [측정 결과](#측정-결과)에 둔다.
+
+### Lost Update와 Last Write Wins는 다른 층의 이름이다
+
+| | Last Write Wins (LWW) | Lost Update (갱신 손실) |
+| --- | --- | --- |
+| 무엇인가 | **동작 규칙**: 같은 값에 여러 쓰기가 오면 마지막에 커밋된 쓰기만 남는다 | **이상 현상**: 반영됐어야 할 갱신 일부가 결과에서 사라진다 |
+| 그 자체로 버그인가 | 아니다. 앞 값과 상관없이 통째로 바꾸는 블라인드 쓰기에서는 정상이다. 예: 닉네임을 두 번 바꾸면 마지막 닉네임이 남는 게 맞다 | 그렇다. 이번 실험에서는 발급 건수만큼 차감돼야 할 수량이 덜 차감된다 |
+| 이번 실험에서의 관계 | 원인 쪽 | 결과 쪽 |
+
+- **읽기 → 애플리케이션에서 계산 → 계산값 쓰기** 구조에 LWW가 겹치면 Lost Update가 된다. 마지막 쓰기는 앞 쓰기가 반영되기 전 값을 바탕으로 계산된 것이기 때문이다.
+- 그래서 덮어쓰기 버전의 최종 remaining은 **발급 횟수와 무관하게**, 마지막으로 커밋한 요청이 읽은 값 - 1로 정해진다. 읽은 값은 1 이상 시작 수량 이하이므로, 최종 remaining은 0부터 시작 수량 - 1 사이 어떤 값이든 될 수 있다.
+- 실제로 시작 10에서 100건이 발급됐는데 remaining이 9로 남은 실행이 있었다. 초과 발급이 90건인데 수량은 거의 그대로 남아 보이므로, 이벤트가 끝나지 않은 것처럼 계속 팔릴 수 있다.
+- LWW가 원인이라는 것을 직접 증명하려면 요청별로 읽은 값과 커밋 순서를 기록해 "최종 remaining = 마지막 커밋 요청이 읽은 값 - 1"을 대조해야 한다. 이번 범위에서는 그 기록을 남기지 않았고, 테스트는 결과 쪽(Lost Update)만 확인한다.
+
 ## 실험 구성
 
-바꾸는 변수는 발급 구현(`CouponIssuer`) **하나뿐**이고, 나머지는 두 테스트가 똑같이 쓴다.
+바꾸는 변수는 발급 구현(`CouponIssuer`) **하나뿐**이고, 나머지는 세 테스트가 똑같이 쓴다.
 
 | 파일 | 내용 | 상태 |
 | --- | --- | --- |
 | `src/main/kotlin/.../NaiveCouponIssuer.kt` | 한 트랜잭션 안에서 읽고 → 판단 → 기록 → 차감 | 완료 |
 | `src/main/kotlin/.../ConditionalUpdateCouponIssuer.kt` | 조건부 UPDATE 한 문장으로 판단 + 차감 | 완료 |
+| `src/main/kotlin/.../ReadThenOverwriteCouponIssuer.kt` | 한 트랜잭션 안에서 읽고 → 판단 → 기록 → 읽어 둔 값 - 1로 덮어쓰기 | 완료 |
 | `src/main/kotlin/.../CouponIssuer.kt` | 인터페이스 `issue(eventId, userId): IssueResult` | 완료 |
 | `src/main/resources/schema.sql` | `coupon`, `coupon_issue` (`(user_id, event_id)` 유니크) | 완료 |
 | `src/test/kotlin/.../support/` | Testcontainers PostgreSQL, 픽스처, 동시 요청 실행기, 지연 훅 | 완료 |
@@ -59,6 +89,7 @@ PostgreSQL, 격리 수준은 기본값 Read Committed.
 - 단언
   - Naive: `coupon_issue 건수 > 시작 수량` 또는 `remaining < 0` (초과 발급 재현 = 통과)
   - 조건부 UPDATE: 성공 응답 = `coupon_issue` 건수 = 시작 수량, `remaining == 0`, 예외 0
+  - 덮어쓰기: `coupon_issue 건수 > 시작 수량`, `0 <= remaining <= 시작 수량 - 1` (초과 발급이 났는데 remaining은 어떤 요청이 읽은 값 - 1에 머묾 = 차감 일부가 사라짐 = 갱신 손실 재현 = 통과). 어느 요청의 쓰기가 남았는지(LWW)는 확인하지 않는다.
 - 시작 수량은 1과 10 두 가지로 돈다.
 
 ### 재현이 타이밍에 흔들리지 않게: 테스트 전용 지연 훅
@@ -67,7 +98,8 @@ PostgreSQL, 격리 수준은 기본값 Read Committed.
 
 - [`RaceWindowDataSource`](src/test/kotlin/lab/scenario/coupon/support/RaceWindowDataSource.kt)가 테스트의 `DataSource`를 감싸서, **`coupon` 테이블을 읽는 SELECT가 끝난 직후** 잠깐(기본 50ms) 멈춘다.
 - 핵심 로직은 건드리지 않는다. JDBC 계층에서 SQL 문자열만 보고 동작하며, `coupon_issue` 조회나 INSERT/UPDATE에는 영향이 없다.
-- 조건부 UPDATE 버전은 `coupon`을 SELECT하지 않으므로 훅이 있어도 아무 일도 일어나지 않는다. 두 테스트에 같은 훅이 걸려 있으니 비교 조건은 같다.
+- 덮어쓰기 버전도 Naive와 같은 지점에서 `coupon`을 SELECT하므로 같은 틈이 벌어진다.
+- 조건부 UPDATE 버전은 `coupon`을 SELECT하지 않으므로 훅이 있어도 아무 일도 일어나지 않는다. 세 테스트에 같은 훅이 걸려 있으니 비교 조건은 같다.
 - 끄거나 조절하려면 `-Prace.window.ms=<밀리초>` (0이면 끔). 훅 없이도 재현되는지 보고 싶을 때 쓴다.
 
 ## 실험 환경: 왜 로컬 Docker(Testcontainers)인가
@@ -108,18 +140,19 @@ Docker가 실행 중이어야 한다 (Testcontainers가 `postgres:18-alpine`을 
 # 한쪽만
 ./gradlew :lab:coupon-race:test --tests '*NaiveCouponIssuerRaceTest'
 ./gradlew :lab:coupon-race:test --tests '*ConditionalUpdateCouponIssuerRaceTest'
+./gradlew :lab:coupon-race:test --tests '*ReadThenOverwriteCouponIssuerRaceTest'
 
 # 지연 훅 끄기 / 조절
 ./gradlew :lab:coupon-race:test -Prace.window.ms=0
 ./gradlew :lab:coupon-race:test -Prace.window.ms=200
 ```
 
-- 발급 메서드 본문이 `TODO("not implemented yet")`이면 `ConcurrentIssueRunner`가 이를 감지해 테스트를 **skip**(가정 실패)으로 처리한다. 지금은 두 구현이 모두 있어 네 테스트가 다 돈다.
+- 발급 메서드 본문이 `TODO("not implemented yet")`이면 `ConcurrentIssueRunner`가 이를 감지해 테스트를 **skip**(가정 실패)으로 처리한다. 지금은 세 구현이 모두 있어 여섯 테스트가 다 돈다.
 - 결과 표는 콘솔에 출력된다.
 
 ## 측정 결과
 
-PostgreSQL 18, Read Committed, 동시 요청 100명. Naive는 지연 훅 50ms 8회, 0ms 6회, 조건부 UPDATE는 50ms 4회, 0ms 3회 실행한 범위다. 모든 실행에서 성공 응답 수와 `coupon_issue` 건수는 같았고, 예외는 없었다.
+PostgreSQL 18, Read Committed, 동시 요청 100명. Naive는 지연 훅 50ms 8회, 0ms 6회, 조건부 UPDATE는 50ms 4회, 0ms 3회, 덮어쓰기는 50ms 5회, 0ms 3회 실행한 범위다. 모든 실행에서 성공 응답 수와 `coupon_issue` 건수는 같았고, 예외는 없었다.
 
 | 구현 | 시작 수량 | 동시 요청 | 지연 훅 | 성공 응답 | coupon_issue 건수 | 최종 remaining |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -131,10 +164,18 @@ PostgreSQL 18, Read Committed, 동시 요청 100명. Naive는 지연 훅 50ms 8�
 | 조건부 UPDATE | 10 | 100 | 50ms | 10 | 10 | 0 |
 | 조건부 UPDATE | 1 | 100 | 0ms | 1 | 1 | 0 |
 | 조건부 UPDATE | 10 | 100 | 0ms | 10 | 10 | 0 |
+| 덮어쓰기 | 1 | 100 | 50ms | 15 ~ 50 | 15 ~ 50 | 0 |
+| 덮어쓰기 | 10 | 100 | 50ms | 100 | 100 | 6 ~ 9 |
+| 덮어쓰기 | 1 | 100 | 0ms | 13 ~ 19 | 13 ~ 19 | 0 |
+| 덮어쓰기 | 10 | 100 | 0ms | 99 ~ 100 | 99 ~ 100 | 1 ~ 6 |
 
 관찰한 점:
 
 - Naive는 모든 실행에서 `최종 remaining = 시작 수량 - 발급 건수`가 정확히 맞았다. 예를 들어 시작 1에서 28건이 나간 실행은 remaining이 1 - 28 = -27이었다. 차감은 하나도 사라지지 않았다. 문제는 발급 여부를 오래된 값으로 판단한 데 있고, 그 결과가 초과 발급이다.
 - 지연 훅을 꺼도(0ms) 초과 발급은 매번 재현됐다. 훅은 틈을 넓혀 건수를 키울 뿐, 현상 자체를 만들지는 않는다.
 - 조건부 UPDATE는 모든 실행에서 발급 건수가 시작 수량과 같고 remaining이 0이었다. 나머지 요청은 모두 매진 응답을 받았다. 판단(`remaining > 0`)이 행 잠금을 잡은 UPDATE 안에서 최신 값으로 이뤄지기 때문이다.
-- 읽어 둔 값으로 덮어쓰는 갱신 손실(Lost Update)은 remaining이 음수로 드러나지 않는 다른 현상이라 별도 실험으로 다룬다.
+- 덮어쓰기는 모든 실행에서 초과 발급이 났지만 remaining은 한 번도 음수가 되지 않았다. 시작 1에서는 늘 0이라 멀쩡해 보였다(읽은 값이 1뿐이니 1 - 1 = 0 말고는 쓸 값이 없다).
+- 시작 10에서는 100명 중 거의 전원이 발급받았는데도 remaining이 1 ~ 9로 남았다. 차감 90건 이상이 사라졌고, 남은 값은 발급 건수가 아니라 마지막으로 커밋한 요청이 읽은 값으로 정해진다. 자세한 해석은 [Lost Update와 Last Write Wins](#lost-update와-last-write-wins는-다른-층의-이름이다) 참고.
+- 시작 10에서는 지연 훅을 꺼도 발급 건수가 99 ~ 100건이었다. 덮어쓰기가 remaining을 계속 양수로 되돌려 놓아, 뒤늦게 읽은 요청도 남아 있다고 판단하기 때문이다.
+
+**PR #1 예상값 정정.** PR #1 설명의 비교 표에서 덮어쓰기 버전을 "시작 1, 100명 중 28명이 1을 읽은 경우 ISSUED 28, remaining 0 (예상, 미측정)"으로 적었다. 시작 1에 한해서는 측정에서도 remaining이 늘 0이었지만, 그 예상은 "덮어쓰기는 remaining을 0으로 남겨 드러나지 않는다"는 일반화로 읽혔고 그 부분이 틀렸다. remaining은 마지막으로 커밋한 요청이 읽은 값 - 1이라, 시작 수량이 1보다 크면 0보다 크게 남을 수 있다(시작 10에서 1 ~ 9). 그래서 이 버전은 "0으로 보여서 안 드러나는" 것이 아니라 "수량이 남아 보여서 계속 팔리는" 쪽이 더 위험하다. 실제 값은 위 표가 기준이다.
