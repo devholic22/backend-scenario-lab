@@ -25,6 +25,7 @@ class ConcurrentIssueRunner(
         eventId: Long,
         initialQuantity: Int,
         users: Int,
+        userIdOf: (Int) -> Long = { it.toLong() },
     ): RaceResult {
         fixture.reset()
         fixture.createEvent(eventId, initialQuantity)
@@ -35,7 +36,7 @@ class ConcurrentIssueRunner(
         try {
             val futures =
                 (1..users).map { i ->
-                    val userId = i.toLong()
+                    val userId = userIdOf(i)
                     pool.submit<Result<IssueResult>> {
                         ready.countDown()
                         start.await()
