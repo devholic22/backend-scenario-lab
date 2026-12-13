@@ -44,6 +44,49 @@ PostgreSQL, 격리 수준은 기본값 Read Committed.
 
 구현 → [`ConditionalUpdateCouponIssuer.issue`](src/main/kotlin/lab/scenario/coupon/ConditionalUpdateCouponIssuer.kt)
 
+### 조건부 UPDATE는 어디까지 안전한가
+
+조건부 UPDATE가 막아 주는 근거는 "같은 행에 대한 쓰기는 한 DB 안에서 행 잠금으로 줄을 선다"는 것 하나다. 그래서 안전한지는 **한 행의 쓰기가 한 곳에서만 일어나는가**로 갈린다.
+
+안전한 구조 (한 행의 쓰기는 한 곳):
+
+| 구조 | 왜 안전한가 |
+| --- | --- |
+| 앱 서버 여러 대 + DB 1대 | 서버가 몇 대든 UPDATE는 같은 DB의 같은 행 잠금 앞에서 줄을 선다 |
+| 프라이머리 1대 + 레플리카 | 쓰기는 프라이머리만 받는다. 레플리카는 읽기 전용이라 차감 판단에 끼어들지 않는다 |
+| 샤딩 | 이벤트 하나의 coupon 행은 한 샤드에만 있다. 그 행의 쓰기는 그 샤드에서 줄을 선다 |
+
+깨지는 구조 (같은 행을 여러 노드가 각자 씀):
+
+- **멀티 프라이머리 + last update wins(LWW)**. 노드마다 자기 coupon 행 사본을 갖고 각자 쓰기를 받는다. `remaining > 0` 판단은 **자기 노드의 사본**으로 내려지고, 상대 노드의 차감은 아직 복제되지 않았으니 보이지 않는다.
+- 복제가 따라잡은 뒤 충돌은 LWW로 풀린다. 이때 복제되는 것은 "1을 빼라"는 연산이 아니라 **바뀐 뒤의 행 값**(remaining = 0)이다. 두 노드 모두 0을 써 넣었으니 늦게 커밋한 쪽 값으로 맞춰도 0이다. 차감 하나가 사라진 갱신 손실이고, remaining만 보면 정상처럼 보인다.
+- 발급 기록(coupon_issue)은 서로 다른 행이라 충돌 없이 양쪽에 다 들어간다. 그래서 결과는 **remaining 0, 발급 2건**이다. [덮어쓰기 버전](#lost-update와-last-write-wins는-다른-층의-이름이다)과 같은 모양의 조용한 초과 발급이, 이번에는 애플리케이션 코드가 아니라 복제 층의 LWW에서 생긴다.
+
+실험: 시작 remaining 1. 구독(복제)을 잠시 멈춘 상태에서 사용자 X가 노드 A에서, 약 0.15초 뒤 사용자 Y가 노드 B에서 발급하고 둘 다 커밋한 뒤 복제를 다시 켰다.
+
+| 시점 | 노드 A remaining | 노드 A 발급 건수 | 노드 B remaining | 노드 B 발급 건수 |
+| --- | --- | --- | --- | --- |
+| 시작 | 1 | 0 | 1 | 0 |
+| X 커밋 (노드 A) | 0 | 1 | 1 | 0 |
+| Y 커밋 (노드 B, 더 늦게) | 0 | 1 | 0 | 1 |
+| 복제 후 | **0** | **2** | **0** | **2** |
+
+- X, Y 응답: 둘 다 `ISSUED`. 시작 수량 1인데 2장이 나갔다.
+- 복제 후 두 노드의 coupon 행은 모두 Y 트랜잭션의 커밋 시각을 가진다. 늦게 커밋한 쪽 행이 남았다는 뜻이다.
+- Spock 충돌 해결 기록(`spock.resolutions`): 노드 B에 `public.coupon: update_update → keep_local` 1건. 늦게 도착한 A의 (더 이른) 차감을 버리고 자기 행을 남겼다. 노드 A는 더 늦은 B의 행을 받아 덮어썼고, 이쪽은 기록이 남지 않았다.
+- coupon_issue PK는 노드별로 범위를 나눴다(A는 1부터, B는 1,000,001부터). 실제로 X는 id 1, Y는 id 1000001로 기록됐고 두 노드에 둘 다 있다.
+- 같은 결과가 4번 실행에서 매번 나왔다. 복제를 멈춰 두고 하므로 타이밍에 흔들리지 않는다.
+
+실험 구성:
+
+- 공식 pgEdge 이미지 `ghcr.io/pgedge/pgedge-postgres:18.7-spock5.0.15-minimal-1`(PostgreSQL 18.7 + Spock 5.0.15)로 노드 두 대를 Testcontainers에서 띄우고, 서로를 구독해 **실제로 양방향 복제**한다. 충돌 해결은 Spock 설정 `spock.conflict_resolution = last_update_wins`(커밋 시각 비교, `track_commit_timestamp = on`)가 한다. LWW를 테스트 코드가 흉내 내지 않는다.
+- 두 노드 모두 `schema.sql`을 그대로 적용한다(remaining에 CHECK 없음, `UNIQUE(user_id, event_id)`). DDL은 복제하지 않고 노드마다 따로 만든다.
+- "복제되기 전에 둘 다 커밋"은 `spock.sub_disable`로 구독을 멈춰서 만든다. 다시 켠 뒤 `spock.wait_slot_confirm_lsn`으로 양쪽이 서로의 변경을 다 받았는지 확인하고 상태를 읽는다.
+- 발급은 `src/main`의 `ConditionalUpdateCouponIssuer`를 그대로 쓴다. 노드마다 작은 스프링 컨텍스트를 띄워 `@Transactional`도 원래대로 걸린다.
+- 이미지를 쓰면서 맞춘 설정: 이 이미지는 기본 `listen_addresses`가 localhost라 `*`로 열었고, PostgreSQL 18.7의 `output_plugin_libraries`에 `spock_output`을 추가해야 복제 슬롯이 만들어졌다.
+
+테스트 → [`ConditionalUpdateCouponIssuerMultiPrimaryLwwTest`](src/test/kotlin/lab/scenario/coupon/ConditionalUpdateCouponIssuerMultiPrimaryLwwTest.kt), 클러스터 구성 → [`SpockCluster`](src/test/kotlin/lab/scenario/coupon/support/SpockCluster.kt)
+
 ## 세 구현 비교
 
 같은 스키마, 같은 동시 요청 실행기, 같은 지연 훅에서 발급 구현만 바꾼다.
@@ -169,6 +212,9 @@ Docker가 실행 중이어야 한다 (Testcontainers가 `postgres:18-alpine`을 
 ./gradlew :lab:coupon-race:test --tests '*NaiveCouponIssuerRaceTest'
 ./gradlew :lab:coupon-race:test --tests '*ConditionalUpdateCouponIssuerRaceTest'
 ./gradlew :lab:coupon-race:test --tests '*ReadThenOverwriteCouponIssuerRaceTest'
+
+# 멀티 프라이머리 + LWW (pgEdge Spock 노드 두 대)
+./gradlew :lab:coupon-race:test --tests '*ConditionalUpdateCouponIssuerMultiPrimaryLwwTest'
 
 # 지연 훅 끄기 / 조절
 ./gradlew :lab:coupon-race:test -Prace.window.ms=0
