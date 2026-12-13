@@ -59,6 +59,8 @@ PostgreSQL, 격리 수준은 기본값 Read Committed.
 - 덮어쓰기 버전은 요청마다 "자기가 읽은 값 - 1"이라는 **상수**를 써 넣는다. 같은 행에 대한 쓰기는 잠금 때문에 차례로 실행되지만, 뒤에 실행된 쓰기는 앞의 결과를 보지 않고 자기 상수로 덮어쓴다. 앞의 차감은 사라진다. remaining만 감시하면 놓치는 초과 발급이다.
 - 측정값은 아래 [측정 결과](#측정-결과)에 둔다.
 
+![덮어쓰기 차감의 갱신 손실 타임라인](lost-update-timeline.svg)
+
 ### Lost Update와 Last Write Wins는 다른 층의 이름이다
 
 | | Last Write Wins (LWW) | Lost Update (갱신 손실) |
