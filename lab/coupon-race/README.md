@@ -53,7 +53,7 @@ PostgreSQL, 격리 수준은 기본값 Read Committed.
 | 구조 | 왜 안전한가 |
 | --- | --- |
 | 앱 서버 여러 대 + DB 1대 | 서버가 몇 대든 UPDATE는 같은 DB의 같은 행 잠금 앞에서 줄을 선다 |
-| 프라이머리 1대 + 레플리카 | 쓰기는 프라이머리만 받는다. 레플리카는 읽기 전용이라 차감 판단에 끼어들지 않는다 |
+| 프라이머리 1대 + 레플리카 | 쓰기는 프라이머리만 받는다. 레플리카는 읽기 전용이라 차감 판단에 끼어들지 않는다. 실험 → [프라이머리 1대와 레플리카에서 확인](#프라이머리-1대와-레플리카에서-확인) |
 | 샤딩 | 이벤트 하나의 coupon 행은 한 샤드에만 있다. 그 행의 쓰기는 그 샤드에서 줄을 선다 |
 
 깨지는 구조 (같은 행을 여러 노드가 각자 씀):
@@ -86,6 +86,48 @@ PostgreSQL, 격리 수준은 기본값 Read Committed.
 - 이미지를 쓰면서 맞춘 설정: 이 이미지는 기본 `listen_addresses`가 localhost라 `*`로 열었고, PostgreSQL 18.7의 `output_plugin_libraries`에 `spock_output`을 추가해야 복제 슬롯이 만들어졌다.
 
 테스트 → [`ConditionalUpdateCouponIssuerMultiPrimaryLwwTest`](src/test/kotlin/lab/scenario/coupon/ConditionalUpdateCouponIssuerMultiPrimaryLwwTest.kt), 클러스터 구성 → [`SpockCluster`](src/test/kotlin/lab/scenario/coupon/support/SpockCluster.kt)
+
+### 프라이머리 1대와 레플리카에서 확인
+
+[위 표](#조건부-update는-어디까지-안전한가)의 안전한 구조 중 "앱 서버 여러 대"와 "프라이머리 1대 + 레플리카"를 합친 구성을 실제로 띄워 확인했다. 멀티 프라이머리와 달리 coupon 행의 쓰기는 프라이머리 한 곳에서만 일어나고, 레플리카는 그 결과를 받아 재생만 한다.
+
+구성:
+
+- PostgreSQL 18.7(`postgres:18.7-alpine`) 프라이머리 1대 + 스트리밍 복제 레플리카 1대. 레플리카는 `pg_basebackup`으로 프라이머리를 떠서 시작하고 WAL을 비동기로 받는다(`pg_stat_replication`의 `state = streaming`, `sync_state = async`).
+- 레플리카가 읽기 전용인지 먼저 확인한다: `pg_is_in_recovery()`가 참이고, 직접 UPDATE하면 `SQLSTATE 25006`(read-only transaction)으로 거부된다.
+- 스키마는 `schema.sql` 그대로 프라이머리에만 적용한다. 레플리카에는 복제로만 들어간다.
+- 앱 서버 두 대를 흉내 내어 커넥션 풀(HikariCP), 스프링 컨텍스트, 트랜잭션 매니저를 서버마다 따로 둔다. 두 서버 모두 프라이머리에 쓰고, 발급 구현은 `ConditionalUpdateCouponIssuer` 그대로다.
+- 시작 remaining 1, `coupon_issue` 0건. 사용자 X는 앱 서버 B, 사용자 Y는 앱 서버 A로 출발 신호 하나에 동시에 요청한다. 어느 쪽이 먼저 차감할지는 정하지 않는다.
+- 두 요청이 실제로 겹쳤는지 확인한다: 먼저 차감에 성공한 요청은 커밋 전에 멈추고, 다른 요청의 `UPDATE coupon`이 프라이머리 `pg_stat_activity`에서 행 잠금을 기다리는(`wait_event_type = 'Lock'`) 것이 보일 때까지 기다린다. 기존 지연 훅(`RaceWindowDataSource`)은 `coupon` SELECT에만 걸려 조건부 UPDATE에는 효과가 없어서, `UPDATE coupon` 직후에 걸리는 테스트 전용 훅을 따로 두었다.
+- 레플리카는 WAL 재생을 멈춰(`pg_wal_replay_pause()`) 복제 전 상태를 고정해 두고, 끝에 재생을 풀어 프라이머리의 `pg_current_wal_lsn()`까지 재생할 때까지 기다린 뒤 비교한다.
+
+노드별 시점 (60회 반복, 모든 회차 같은 값):
+
+| 시점 | 무슨 일이 있었나 | 프라이머리 remaining | 프라이머리 발급 건수 | 레플리카 remaining | 레플리카 발급 건수 |
+| --- | --- | --- | --- | --- | --- |
+| 시작 | | 1 | 0 | 1 | 0 |
+| 첫 커밋 | 먼저 차감한 요청이 커밋. 다른 요청의 UPDATE는 그동안 행 잠금을 기다렸다 | 0 | 1 | 1 | 0 |
+| 둘째 요청 결과 | 잠금이 풀린 뒤 `remaining > 0`을 최신 값 0으로 다시 평가 → 0행 → `SOLD_OUT` | 0 | 1 | 1 | 0 |
+| 복제 후 | 레플리카 재생 재개, LSN 따라잡음 | 0 | 1 | 0 | 1 |
+
+- 응답은 60회 모두 `ISSUED` 1, `SOLD_OUT` 1. 먼저 차감한 쪽은 X가 40회, Y가 20회로 순서는 회차마다 달랐다.
+- 행 잠금 대기는 60회 모두 관측됐다.
+
+왜 막히나:
+
+- 앞 절의 근거 그대로다. 앱 서버와 커넥션이 달라도 두 차감은 프라이머리의 같은 행으로 가고, 그 행 잠금 앞에서 한 줄로 선다.
+- 늦은 UPDATE는 앞 트랜잭션이 커밋할 때까지 기다렸다가, 잠금을 얻은 뒤 `WHERE remaining > 0`을 최신 커밋 값(0)으로 다시 평가한다(Read Committed). 조건이 거짓이라 0행이 바뀌고, 발급 기록 없이 `SOLD_OUT`을 돌려준다.
+- 레플리카는 프라이머리가 이미 정한 결과(WAL)를 순서대로 재생할 뿐이다. 멀티 프라이머리처럼 노드마다 따로 판단한 행 값이 LWW로 부딪히는 일이 없다. 복제가 늦는 동안 레플리카는 remaining 1을 보여 주지만(표의 첫 커밋 ~ 둘째 요청 결과), 그 값으로 차감을 결정하는 코드가 없으니 초과 발급으로 이어지지 않는다.
+- 레플리카에서 읽은 remaining으로 "남아 있다"고 판단한 뒤 프라이머리에 쓰는 코드였다면 오래된 읽기로 판단하는 구조라 Naive와 같은 틈이 생길 것으로 본다. 이번에는 측정하지 않았다.
+
+사용자를 늘린 버전: 서로 다른 사용자 100명을 앱 서버 두 대에 반씩(사용자 번호 홀짝) 나눠, 기존 동시 요청 실행기(`ConcurrentIssueRunner`)로 동시에 보낸다. 레플리카 재생은 멈추지 않는다. 시작 수량마다 15회(5회씩 3번 실행).
+
+| 시작 수량 | 동시 요청 | 성공 응답 | 매진 응답 | 예외 | 프라이머리 remaining / 발급 건수 | 레플리카 remaining / 발급 건수 (복제 후) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 100 | 1 | 99 | 0 | 0 / 1 | 0 / 1 |
+| 10 | 100 | 10 | 90 | 0 | 0 / 10 | 0 / 10 |
+
+테스트 → [`ConditionalUpdateCouponIssuerPrimaryReplicaTest`](src/test/kotlin/lab/scenario/coupon/ConditionalUpdateCouponIssuerPrimaryReplicaTest.kt), 구성 → [`PrimaryReplicaCluster`](src/test/kotlin/lab/scenario/coupon/support/PrimaryReplicaCluster.kt), [`AppServer`](src/test/kotlin/lab/scenario/coupon/support/AppServer.kt)
 
 ## 세 구현 비교
 
@@ -215,6 +257,9 @@ Docker가 실행 중이어야 한다 (Testcontainers가 `postgres:18-alpine`을 
 
 # 멀티 프라이머리 + LWW (pgEdge Spock 노드 두 대)
 ./gradlew :lab:coupon-race:test --tests '*ConditionalUpdateCouponIssuerMultiPrimaryLwwTest'
+
+# 프라이머리 1대 + 레플리카 1대 (postgres:18.7-alpine 컨테이너 두 개)
+./gradlew :lab:coupon-race:test --tests '*ConditionalUpdateCouponIssuerPrimaryReplicaTest'
 
 # 지연 훅 끄기 / 조절
 ./gradlew :lab:coupon-race:test -Prace.window.ms=0
