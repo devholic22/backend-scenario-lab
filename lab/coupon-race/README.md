@@ -183,6 +183,81 @@ PostgreSQL, 격리 수준은 기본값 Read Committed.
 
 테스트 → [`ConditionalUpdateCouponIssuerSameUserTest`](src/test/kotlin/lab/scenario/coupon/ConditionalUpdateCouponIssuerSameUserTest.kt)
 
+### 차감은 됐는데 발급 기록이 빠지는 경우
+
+1,000장 이벤트가 끝났는데 `remaining = 0`이고 `coupon_issue`는 997건인 상태를 생각해 본다. 차감은 1,000번 일어났는데 기록은 997건이니, 기록 없는 차감이 3건 있다.
+
+전제:
+
+- PostgreSQL 18, 프라이머리 1대, Read Committed.
+- 공유 자원은 `coupon` 행 하나(`event_id = 1`).
+- 스키마는 이 레포의 `schema.sql` 그대로다. `remaining`에 CHECK가 없고, `coupon_issue`에는 `(user_id, event_id)` UNIQUE(`uk_coupon_issue_user_event`)가 있다.
+
+대상 구현: `ConditionalUpdateCouponIssuer`와 SQL은 같지만 `@Transactional`이 없는 코드다. 레포 구현이 아니라 비교용으로 가정한 코드다. 트랜잭션으로 묶지 않았으므로 ①과 ②가 각각 자동 커밋된다.
+
+```kotlin
+// 비교용 가정: @Transactional 없음 → ①, ②가 각각 자동 커밋된다
+fun issue(eventId: Long, userId: Long): IssueResult {
+    // ① 차감
+    val issued = jdbc.sql("UPDATE coupon SET remaining = remaining - 1 WHERE event_id = :eventId AND remaining > 0")
+        .param("eventId", eventId)
+        .update()
+
+    if (issued > 0) {
+        // ② 발급 기록
+        jdbc.sql("INSERT INTO coupon_issue (event_id, user_id) VALUES (:eventId, :userId)")
+            .param("eventId", eventId)
+            .param("userId", userId)
+            .update()
+        return IssueResult.ISSUED
+    }
+    return IssueResult.SOLD_OUT
+}
+```
+
+어긋나는 흐름:
+
+| 시점 | 요청 user_id | 하는 일 | remaining | coupon_issue 건수 |
+| --- | --- | --- | --- | --- |
+| t0 | | 시작 | 1000 | 0 |
+| t1 | 1 | ① 차감 성공, 커밋 | 999 | 0 |
+| t2 | 1 | ② 기록 성공, 커밋 | 999 | 1 |
+| t3 | 1 (재요청) | ① 차감 성공, 커밋 | 998 | 1 |
+| t4 | 1 (재요청) | ② `uk_coupon_issue_user_event` 위반으로 실패. ①은 이미 커밋돼 되돌릴 수 없다 | 998 | 1 |
+
+- 장애가 아니라 같은 사용자의 재요청이라는 정상적인 행동만으로 생긴다.
+- t4에서 차감 1건이 기록 없이 남는다. 이 일이 이벤트 동안 3번 일어나면 마지막 상태가 remaining 0, 기록 997건이 된다.
+
+어긋남을 늘리지 않는 경우: 재고가 0이 된 뒤의 재요청
+
+| 시점 | 요청 user_id | 하는 일 | remaining | coupon_issue 건수 |
+| --- | --- | --- | --- | --- |
+| tₙ | | 직전 상태 | 1 | 997 |
+| tₙ₊₁ | 3 | ① 차감 성공 | 0 | 997 |
+| tₙ₊₂ | 3 | ② 기록 성공 | 0 | 998 |
+| tₙ₊₃ | 1 (재요청) | ① 0행 → ②를 호출하지 않고 `SOLD_OUT` | 0 | 998 |
+
+- ①이 0행이면 차감도 기록도 없으니 정상적인 매진이다.
+- 기록 없는 차감은 ① 성공 + ② 실패 조합에서만 생긴다.
+
+재현: 위 코드를 테스트 쪽에만 두고(`src/main`은 그대로), Testcontainers PostgreSQL에서 요청을 한 스레드로 차례로 보냈다. 동시성이 아니라 커밋 경계 때문에 생기는 어긋남이라 동시 요청은 쓰지 않는다.
+
+```bash
+./gradlew :lab:coupon-race:test --tests '*AutoCommitIssueRecordMismatchTest'
+```
+
+| 경우 | 요청 | 재요청의 ② | 끝 remaining | 끝 coupon_issue 건수 |
+| --- | --- | --- | --- | --- |
+| 시작 1000, 발급 후 같은 사용자 재요청 | user 1 → user 1 | `DuplicateKeyException` (`uk_coupon_issue_user_event` 위반) | 998 | 1 |
+| 시작 1, 재고 0이 된 뒤 같은 사용자 재요청 | user 1 → user 1 | 호출 안 함 (① 0행, `SOLD_OUT`) | 0 | 1 |
+| 시작 10, 끝 상태 축소판 | user 1~7 → user 1~3 재요청 → user 1 한 번 더 | 재요청 3번 모두 `DuplicateKeyException`, 마지막 1번은 `SOLD_OUT` | 0 | 7 |
+
+- 마지막 경우는 1,000장 / 997건을 10장 / 7건으로 줄인 것이다. 차감 10번, 기록 7건, 기록 없는 차감 3건. 시점별 remaining과 건수는 테스트가 콘솔에 표로 출력한다.
+
+테스트 → [`AutoCommitIssueRecordMismatchTest`](src/test/kotlin/lab/scenario/coupon/AutoCommitIssueRecordMismatchTest.kt), 비교용 구현 → [`AutoCommitCouponIssuer`](src/test/kotlin/lab/scenario/coupon/support/AutoCommitCouponIssuer.kt)
+
+정리: ①과 ②가 따로 커밋되면 ②가 실패했을 때 ①을 되돌릴 수단이 없다. ① 차감은 이미 커밋돼 다른 트랜잭션에 보이고, 그 뒤에 일어난 ②의 실패는 ①과 아무 관계가 없는 별개의 문장이기 때문이다. 차감을 되돌려 주는 것은 두 문장을 한 트랜잭션으로 묶었을 때의 롤백이다.
+
 ## 실험 구성
 
 바꾸는 변수는 발급 구현(`CouponIssuer`) **하나뿐**이고, 나머지는 세 테스트가 똑같이 쓴다.
@@ -260,6 +335,9 @@ Docker가 실행 중이어야 한다 (Testcontainers가 `postgres:18-alpine`을 
 
 # 프라이머리 1대 + 레플리카 1대 (postgres:18.7-alpine 컨테이너 두 개)
 ./gradlew :lab:coupon-race:test --tests '*ConditionalUpdateCouponIssuerPrimaryReplicaTest'
+
+# 비교용: 차감과 발급 기록이 각각 자동 커밋될 때의 재요청
+./gradlew :lab:coupon-race:test --tests '*AutoCommitIssueRecordMismatchTest'
 
 # 지연 훅 끄기 / 조절
 ./gradlew :lab:coupon-race:test -Prace.window.ms=0
