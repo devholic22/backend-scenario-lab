@@ -17,6 +17,7 @@ import javax.sql.DataSource
  * - `coupon_issue`를 읽는 SELECT, INSERT, UPDATE에는 영향이 없다.
  * - 조건부 UPDATE 버전처럼 `coupon`을 SELECT하지 않는 구현에는 아무 일도 하지 않는다.
  * - 시스템 프로퍼티 `race.window.ms`로 조절한다. 0이면 끈다. 기본값은 [DEFAULT_WINDOW_MILLIS].
+ * - 멈추는 대신 다른 일을 끼워 넣으려면 콜백을 받는 [wrap]을 쓴다. (예: [StepHooks]로 순서를 강제하는 테스트)
  */
 object RaceWindowDataSource {
     const val DEFAULT_WINDOW_MILLIS = 50L
@@ -30,20 +31,27 @@ object RaceWindowDataSource {
         windowMillis: Long,
     ): DataSource {
         if (windowMillis <= 0) return target
-        return proxy(target, DataSource::class.java) { method, result, _ ->
-            if (method.name == "getConnection") wrapConnection(result as Connection, windowMillis) else result
-        }
+        return wrap(target) { Thread.sleep(windowMillis) }
     }
+
+    /** `coupon`을 읽는 SELECT가 끝난 직후, 결과를 돌려주기 전에 [afterCouponRead]를 부른다. */
+    fun wrap(
+        target: DataSource,
+        afterCouponRead: () -> Unit,
+    ): DataSource =
+        proxy(target, DataSource::class.java) { method, result, _ ->
+            if (method.name == "getConnection") wrapConnection(result as Connection, afterCouponRead) else result
+        }
 
     private fun wrapConnection(
         connection: Connection,
-        windowMillis: Long,
+        afterCouponRead: () -> Unit,
     ): Connection =
         proxy(connection, Connection::class.java) { method, result, args ->
             if (method.name == "prepareStatement" && result is Statement) {
-                wrapStatement(result, windowMillis, sql = args?.firstOrNull() as? String)
+                wrapStatement(result, afterCouponRead, sql = args?.firstOrNull() as? String)
             } else if (method.name == "createStatement" && result is Statement) {
-                wrapStatement(result, windowMillis, sql = null)
+                wrapStatement(result, afterCouponRead, sql = null)
             } else {
                 result
             }
@@ -51,7 +59,7 @@ object RaceWindowDataSource {
 
     private fun wrapStatement(
         statement: Statement,
-        windowMillis: Long,
+        afterCouponRead: () -> Unit,
         sql: String?,
     ): Statement {
         val interfaces = statement.javaClass.allInterfaces().filter { Statement::class.java.isAssignableFrom(it) }
@@ -61,7 +69,7 @@ object RaceWindowDataSource {
                 if (method.name == "executeQuery" || method.name == "execute") {
                     val executedSql = sql ?: args?.firstOrNull() as? String
                     if (executedSql != null && READS_COUPON.containsMatchIn(executedSql)) {
-                        Thread.sleep(windowMillis)
+                        afterCouponRead()
                     }
                 }
                 result

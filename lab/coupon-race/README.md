@@ -273,6 +273,78 @@ fun issue(eventId: Long, userId: Long): IssueResult {
 
 정리: ①과 ②가 따로 커밋되면 ②가 실패했을 때 ①을 되돌릴 수단이 없다. ① 차감은 이미 커밋돼 다른 트랜잭션에 보이고, 그 뒤에 일어난 ②의 실패는 ①과 아무 관계가 없는 별개의 문장이기 때문이다. 차감을 되돌려 주는 것은 두 문장을 한 트랜잭션으로 묶었을 때의 롤백이다.
 
+## 서버 2대에서 synchronized가 못 막는 이유와 잠금 해제 시점
+
+Naive 버전 앞에 애플리케이션 잠금을 두면 막을 수 있을까. 두 가지를 확인했다. 서버가 2대일 때 `synchronized`가 무엇을 줄 세우는지, 그리고 서버 간 공유 잠금으로 바꿨을 때 잠금을 언제 풀어야 하는지다.
+
+전제:
+
+- PostgreSQL 18, Read Committed. 스키마는 `schema.sql` 그대로다(`remaining`에 CHECK 없음, `coupon_issue`에 `UNIQUE(user_id, event_id)`).
+- 기준 구현은 [`NaiveCouponIssuer`](src/main/kotlin/lab/scenario/coupon/NaiveCouponIssuer.kt)다. `@Transactional` 안에서 SELECT remaining → 0보다 크면 INSERT coupon_issue → `UPDATE coupon SET remaining = remaining - 1`.
+- 서버 2대 = 애플리케이션 두 개, DB 한 대. 시작 remaining 1, user 1(A)은 서버 A로, user 2(B)는 서버 B로 동시에 들어온다.
+
+### `@Synchronized` 퍼사드: 잠금이 서버마다 따로 있다
+
+`@Synchronized fun issue()`로 Naive를 감싼 퍼사드는 서버 한 대에서는 막힌다. 퍼사드 객체의 모니터가 커밋이 끝날 때까지 다음 요청을 세워 두기 때문이다. 하지만 서버가 2대면 퍼사드 객체도 서버마다 하나씩 있어 잠금이 공유되지 않는다.
+
+| 시점 | 서버 A (user 1) | 서버 B (user 2) | 커밋된 remaining | 커밋된 coupon_issue 건수 |
+| --- | --- | --- | --- | --- |
+| t0 | 요청 도착 | 요청 도착 | 1 | 0 |
+| t1 | SELECT → 1 | SELECT → 1 | 1 | 0 |
+| t2 | INSERT | INSERT | 1 | 0 |
+| t3 | UPDATE (행 잠금 획득) | UPDATE (A의 행 잠금 대기) | 1 | 0 |
+| t4 | 커밋, ISSUED | 대기 끝, 최신 커밋 값 0에서 차감 | 0 | 1 |
+| t5 | - | 커밋, ISSUED | -1 | 2 |
+
+- 같은 행에 대한 UPDATE는 동시에 실행되지 않는다. 나중 쪽은 앞 트랜잭션이 커밋할 때까지 기다린다.
+- `remaining - 1`은 앱이 처음 읽은 값이 아니라 기다린 뒤의 최신 커밋 값에 적용된다. 그래서 0에서 한 번 더 차감돼 -1이 된다. 판단은 t1에 읽은 1로 이미 끝났으므로 B도 발급한다.
+- 앱에서 계산한 값(읽은 값 - 1 = 0)으로 덮어쓰면 remaining은 0으로 보이지만 기록은 2건이다. 위의 [덮어쓰기 버전](#세-구현-비교)과 같은 갱신 손실이다.
+
+### 서버 간 공유 잠금: 무엇을 감싸야 하나
+
+서버 사이를 줄 세우려면 두 서버가 함께 보는 잠금(분산 락)이 필요하다. 이때 `@Synchronized`는 필요 없다. 공유 잠금이 이미 서버 안의 요청까지 줄 세운다.
+
+- 잠금은 **판단에 쓰는 SELECT부터 UPDATE까지** 감싸야 한다. INSERT만 감싸면 두 요청이 잠금 밖에서 둘 다 1을 읽고, 잠금 안에서는 이미 내린 결정을 차례로 실행할 뿐이다.
+- 감싸는 범위가 맞아도 **푸는 시점**이 남는다.
+
+### 잠금 해제 시점: 커밋보다 먼저 풀면
+
+`@Transactional` 메서드 안의 try/finally에서 잠금을 풀면, 트랜잭션 프록시의 순서 때문에 "finally에서 해제 → 메서드 반환 → 커밋"이 된다. 잠금이 커밋보다 먼저 풀린다. 그 틈에 B가 잠금을 잡고 SELECT하면, Read Committed라 A의 차감은 아직 보이지 않고 이전 커밋 값 1을 읽는다.
+
+| 시점 | 서버 A (user 1) | 서버 B (user 2) | 커밋된 remaining | 커밋된 coupon_issue 건수 |
+| --- | --- | --- | --- | --- |
+| t0 | 잠금 획득 | 잠금 대기 | 1 | 0 |
+| t1 | SELECT → 1, INSERT, UPDATE | 대기 | 1 | 0 |
+| t2 | 잠금 해제 (커밋 전) | 잠금 획득 | 1 | 0 |
+| t3 | (커밋 전) | SELECT → 1 (커밋된 값) | 1 | 0 |
+| t4 | 커밋, ISSUED | INSERT, UPDATE | 0 | 1 |
+| t5 | - | 커밋, ISSUED | -1 | 2 |
+
+- B의 UPDATE가 A의 커밋 전에 실행되면 행 잠금으로 A의 커밋을 기다린다. 어느 쪽이든 결과는 같다. B는 t3에 1을 읽고 발급을 결정했고, UPDATE는 최신 커밋 값 0에서 차감한다.
+- 잠금을 트랜잭션 밖으로 옮겨 "잠금 획득 → 트랜잭션 메서드 호출(커밋까지 끝남) → 잠금 해제"로 하면, t3의 B는 A가 커밋한 0을 읽고 `SOLD_OUT`으로 끝난다. remaining 0, 기록 1건.
+
+### 재현
+
+순서는 sleep이 아니라 신호로 강제한다. 테스트 전용 훅([`StepHooks`](src/test/kotlin/lab/scenario/coupon/support/StepHooks.kt))을 `coupon` SELECT 직후와 잠금 해제 직후에 걸고, `CyclicBarrier`·`CountDownLatch`로 상대 요청이 원하는 지점에 올 때까지 기다리게 한다. 공유 잠금은 한 JVM 안의 키별 `ReentrantLock`([`InMemoryDistributedLock`](src/test/kotlin/lab/scenario/coupon/support/InMemoryDistributedLock.kt))으로 대신하고, 서버 2대는 같은 issuer 빈과 같은 DB를 쓰는 객체 두 개로 흉내 낸다. 비교용 코드는 모두 `src/test`에만 두고 `src/main`은 그대로다.
+
+```bash
+./gradlew :lab:coupon-race:test --tests '*SynchronizedFacadeMultiServerTest' --tests '*LockReleaseTimingTest'
+```
+
+| 경우 | 강제한 순서 | A | B | 끝 remaining | 끝 coupon_issue 건수 |
+| --- | --- | --- | --- | --- | --- |
+| `@Synchronized` 퍼사드 2개 (서버 2대) | 두 요청이 각자의 퍼사드 안에서 SELECT를 마친 뒤 진행 | `ISSUED` | `ISSUED` | -1 | 2 |
+| `@Synchronized` 퍼사드 1개 (대조) | A가 SELECT를 마친 뒤, B가 같은 퍼사드의 모니터에서 막힌 것을 확인하고 진행 | `ISSUED` | `SOLD_OUT` | 0 | 1 |
+| 공유 잠금, 트랜잭션 안에서 해제 | A가 잠금을 푼 직후(트랜잭션 열림) 멈추고, B가 SELECT를 마친 뒤 A 커밋 | `ISSUED` | `ISSUED` | -1 | 2 |
+| 공유 잠금, 트랜잭션 밖에서 해제 | 같은 순서. A가 잠금을 푼 시점에 트랜잭션은 이미 끝남 | `ISSUED` | `SOLD_OUT` | 0 | 1 |
+
+- 지연 훅 50ms와 0ms에서 각각 5번씩 돌려 10번 모두 같은 결과였다.
+- 잠금 해제 직후에 트랜잭션이 열려 있었는지(`TransactionSynchronizationManager.isActualTransactionActive()`)도 함께 단언한다. 트랜잭션 안에서 해제하는 경우는 열림, 밖에서 해제하는 경우는 끝남이다.
+
+테스트 → [`SynchronizedFacadeMultiServerTest`](src/test/kotlin/lab/scenario/coupon/SynchronizedFacadeMultiServerTest.kt), [`LockReleaseTimingTest`](src/test/kotlin/lab/scenario/coupon/LockReleaseTimingTest.kt), 비교용 구현 → [`SynchronizedCouponFacade`](src/test/kotlin/lab/scenario/coupon/support/SynchronizedCouponFacade.kt), [`LockInsideTransactionCouponIssuer`](src/test/kotlin/lab/scenario/coupon/support/LockInsideTransactionCouponIssuer.kt), [`LockOutsideTransactionCouponIssuer`](src/test/kotlin/lab/scenario/coupon/support/LockOutsideTransactionCouponIssuer.kt)
+
+정리: `synchronized`는 서버 하나 안에서만 효과가 있고, 잠금은 판단에 쓰는 읽기부터 쓰기까지 덮어야 하며, 커밋한 뒤에 풀어야 한다(커밋 전에 풀면 다음 요청이 이전 커밋 값을 읽는다).
+
 ## 실험 구성
 
 바꾸는 변수는 발급 구현(`CouponIssuer`) **하나뿐**이고, 나머지는 세 테스트가 똑같이 쓴다.
@@ -327,7 +399,7 @@ fun issue(eventId: Long, userId: Long): IssueResult {
 **EC2/RDS로 옮기는 시점**
 
 - p99 같은 지연 시간 측정이 필요할 때. 노트북에서 잰 값은 근거로 약하다.
-- 서버가 여러 대인 상황을 봐야 할 때. 예: 애플리케이션 락이 서버 2대에서 깨지는 실험.
+- 서버가 여러 대인 상황을 실제 프로세스와 네트워크로 봐야 할 때. 예: 실제 분산 락 저장소와 네트워크 지연을 넣고 서버 2대에서 잠금 해제 시점을 확인하는 실험. 정합성 쪽은 [서버 2대에서 synchronized가 못 막는 이유와 잠금 해제 시점](#서버-2대에서-synchronized가-못-막는-이유와-잠금-해제-시점)에서 한 JVM 안의 객체 두 개로 먼저 확인했다.
 - DB 장애 전환, 네트워크 지연 같은 장애를 주입할 때.
 
 순서는 로컬에서 정합성을 확인한 뒤, 클라우드에서 성능과 장애를 측정한다.
@@ -353,6 +425,10 @@ Docker가 실행 중이어야 한다 (Testcontainers가 `postgres:18-alpine`을 
 
 # 비교용: 차감과 발급 기록이 각각 자동 커밋될 때의 재요청
 ./gradlew :lab:coupon-race:test --tests '*AutoCommitIssueRecordMismatchTest'
+
+# 비교용: 서버 2대의 @Synchronized 퍼사드, 공유 잠금의 해제 시점
+./gradlew :lab:coupon-race:test --tests '*SynchronizedFacadeMultiServerTest'
+./gradlew :lab:coupon-race:test --tests '*LockReleaseTimingTest'
 
 # 지연 훅 끄기 / 조절
 ./gradlew :lab:coupon-race:test -Prace.window.ms=0
